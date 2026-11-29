@@ -1,4 +1,5 @@
 import hmac
+import queue
 import sqlite3
 import hashlib
 import ipaddress
@@ -10,7 +11,8 @@ import time
 from datetime import datetime
 from functools import wraps
 from flask import (Flask, render_template, jsonify, request,
-                   redirect, url_for, session, flash, send_file)
+                   redirect, url_for, session, flash, send_file,
+                   g, has_request_context)
 from groq import Groq
 from dotenv import load_dotenv
 import incident_engine
@@ -43,16 +45,71 @@ def _is_pg():
     return bool(DATABASE_URL)
 
 
+_PG_POOL = queue.LifoQueue(maxsize=6)
+_PG_POOL_MAX_AGE = 120.0  # seconds before refreshing an idle pooled connection
+
+
+class _PooledPGConnection:
+    """Lightweight wrapper that returns a healthy psycopg connection to the pool on close()."""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._returned = False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def close(self):
+        if self._returned or self._conn is None:
+            return
+        self._returned = True
+        try:
+            if self._conn.closed or self._conn.broken:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                return
+            self._conn.rollback()
+            _PG_POOL.put_nowait((self._conn, time.time()))
+        except Exception:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+
 def get_db():
     """
     Return an open database connection.
-    - PostgreSQL (psycopg 3 dict_row) when DATABASE_URL is set.
+    - PostgreSQL (psycopg 3 dict_row, pooled) when DATABASE_URL is set.
     - SQLite with Row factory for local development.
     """
     if _is_pg():
         import psycopg
         from psycopg.rows import dict_row
-        return psycopg.connect(DATABASE_URL, connect_timeout=10, row_factory=dict_row)
+        now = time.time()
+        while True:
+            try:
+                raw_conn, last_used = _PG_POOL.get_nowait()
+            except queue.Empty:
+                break
+            if raw_conn.closed or raw_conn.broken or (now - last_used) > _PG_POOL_MAX_AGE:
+                try:
+                    raw_conn.close()
+                except Exception:
+                    pass
+                continue
+            try:
+                raw_conn.rollback()
+                return _PooledPGConnection(raw_conn)
+            except Exception:
+                try:
+                    raw_conn.close()
+                except Exception:
+                    pass
+        raw_conn = psycopg.connect(DATABASE_URL, connect_timeout=10, row_factory=dict_row)
+        return _PooledPGConnection(raw_conn)
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
     return conn
@@ -300,13 +357,18 @@ def init_db():
 def get_current_user():
     if "user_id" not in session:
         return None
+    if has_request_context() and hasattr(g, "_current_user"):
+        return g._current_user
     conn = get_db()
     cur  = _cursor(conn)
     ph   = _ph()
     _execute(cur, f"SELECT * FROM users WHERE id = {ph}", (session["user_id"],))
     row = cur.fetchone()
     conn.close()
-    return dict(row) if row else None
+    user = dict(row) if row else None
+    if has_request_context():
+        g._current_user = user
+    return user
 
 
 # ─────────────────────────────────────────────
