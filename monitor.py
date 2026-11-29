@@ -22,6 +22,7 @@ init(autoreset=True)
 
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("NETGUARD_DB_PATH", os.path.join(_BASE_DIR, "network_monitor.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 DEFAULT_INTERVAL_SECONDS = int(os.environ.get("MONITOR_INTERVAL_SECONDS", "60"))
 TELEGRAM_ALERT_ENABLED = os.environ.get("MONITOR_TELEGRAM_ALERTS", "true").lower() in ("true", "1", "yes")
 REMOTE_URL = os.environ.get("NETGUARD_REMOTE_URL", "").strip().rstrip("/")
@@ -30,15 +31,45 @@ AGENT_KEY = os.environ.get("MONITOR_SYNC_KEY") or os.environ.get("SECRET_KEY", "
 _ICMP_AVAILABLE = True
 
 
-def get_db_connection(db_path: str = None) -> sqlite3.Connection:
-    """Create a SQLite connection with Row factory and timeout."""
+def _is_pg():
+    """Return True when running against PostgreSQL (Supabase on Render)."""
+    return bool(DATABASE_URL)
+
+
+def get_db_connection(db_path: str = None):
+    """Create a database connection (PostgreSQL or SQLite) with dict-row support."""
+    if _is_pg():
+        import psycopg2
+        import psycopg2.extras
+        conn = psycopg2.connect(DATABASE_URL, connect_timeout=10)
+        conn.autocommit = False
+        return conn
     path = db_path or DB_PATH
     conn = sqlite3.connect(path, timeout=10.0)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def get_devices(conn: sqlite3.Connection = None) -> list:
+def _cursor(conn):
+    """Return a dict-row cursor regardless of DB backend."""
+    if _is_pg():
+        import psycopg2.extras
+        return conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    return conn.cursor()
+
+
+def _execute(cur, sql, params=None):
+    """Execute SQL, auto-converting ? placeholders to %s for PostgreSQL."""
+    if _is_pg():
+        sql = sql.replace("?", "%s")
+    if params is not None:
+        cur.execute(sql, params)
+    else:
+        cur.execute(sql)
+    return cur
+
+
+def get_devices(conn=None) -> list:
     """
     Retrieve all configured devices with their complete attributes:
     category, criticality, is_maintenance, maintenance_reason,
@@ -50,8 +81,8 @@ def get_devices(conn: sqlite3.Connection = None) -> list:
         should_close = True
 
     try:
-        cur = conn.cursor()
-        cur.execute("""
+        cur = _cursor(conn)
+        _execute(cur, """
             SELECT id, name, ip_address, category, criticality,
                    is_maintenance, maintenance_reason,
                    latency_threshold_ms, critical_latency_threshold_ms
@@ -61,7 +92,7 @@ def get_devices(conn: sqlite3.Connection = None) -> list:
         rows = [dict(r) for r in cur.fetchall()]
         if rows:
             return rows
-    except sqlite3.OperationalError:
+    except Exception:
         pass
     finally:
         if should_close:
@@ -161,15 +192,15 @@ def ping_device(ip: str) -> tuple:
         return _tcp_probe(ip)
 
 
-def save_to_db(conn: sqlite3.Connection, name: str, ip: str,
+def save_to_db(conn, name: str, ip: str,
                status: str, latency: float, timestamp: str = None):
     """
     Persist ping telemetry log into network_logs table.
     Preserves exact historical schema and device/IP correlation.
     """
     ts = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    cur = conn.cursor()
-    cur.execute("""
+    cur = _cursor(conn)
+    _execute(cur, """
         INSERT INTO network_logs (device, ip, status, latency_ms, timestamp)
         VALUES (?, ?, ?, ?, ?)
     """, (name, ip, status, latency, ts))
@@ -234,7 +265,7 @@ def run_remote_monitor_cycle(ping_func=None) -> list:
     return cycle_results
 
 
-def run_monitor_cycle(conn: sqlite3.Connection = None, ping_func=None) -> list:
+def run_monitor_cycle(conn=None, ping_func=None) -> list:
     """
     Execute a single complete monitoring pass across all configured devices:
       1. Fetch device configurations

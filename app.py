@@ -25,6 +25,9 @@ app.secret_key = os.environ.get("SECRET_KEY", "netguard-dev-secret-change-in-pro
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("NETGUARD_DB_PATH", os.path.join(BASE_DIR, "network_monitor.db"))
 
+# Supabase / PostgreSQL support — set DATABASE_URL env var on Render to enable
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+
 # Get Groq configuration from environment
 groq_api_key = os.environ.get("GROQ_API_KEY")
 GROQ_MODEL   = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
@@ -32,13 +35,80 @@ client       = Groq(api_key=groq_api_key) if groq_api_key else None
 
 
 # ---------------------------------------------
-#  DB helpers
+#  DB helpers  (dual-mode: PostgreSQL or SQLite)
 # ---------------------------------------------
 
+def _is_pg():
+    """Return True when running against PostgreSQL (Supabase on Render)."""
+    return bool(DATABASE_URL)
+
+
 def get_db():
+    """
+    Return an open database connection.
+    - PostgreSQL (psycopg2 RealDictCursor) when DATABASE_URL is set.
+    - SQLite with Row factory for local development.
+    """
+    if _is_pg():
+        import psycopg2
+        import psycopg2.extras
+        conn = psycopg2.connect(DATABASE_URL, connect_timeout=10)
+        conn.autocommit = False
+        return conn
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _cursor(conn):
+    """Return a dict-row cursor regardless of DB backend."""
+    if _is_pg():
+        import psycopg2.extras
+        return conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    return conn.cursor()
+
+
+def _ph():
+    """Return the correct SQL parameter placeholder for the active backend."""
+    return "%s" if _is_pg() else "?"
+
+
+def _is_duplicate_error(exc) -> bool:
+    """Return True when the exception represents a unique-constraint violation."""
+    if _is_pg():
+        import psycopg2
+        return isinstance(exc, psycopg2.errors.UniqueViolation)
+    return isinstance(exc, sqlite3.IntegrityError)
+
+
+def _execute(cur, sql, params=None):
+    """Execute SQL, auto-converting ? placeholders to %s for PostgreSQL."""
+    if _is_pg():
+        sql = sql.replace("?", "%s")
+    if params is not None:
+        cur.execute(sql, params)
+    else:
+        cur.execute(sql)
+    return cur
+
+
+def _fetchone_count(cur):
+    """Extract a COUNT(*) result regardless of backend (dict row vs tuple)."""
+    row = cur.fetchone()
+    if row is None:
+        return 0
+    if isinstance(row, dict):
+        return next(iter(row.values()), 0) or 0
+    return row[0] or 0
+
+
+def _lastrowid(cur, conn):
+    """Get the last inserted row ID, compatible with both SQLite and PostgreSQL."""
+    if _is_pg():
+        cur.execute("SELECT lastval()")
+        row = cur.fetchone()
+        return row["lastval"] if isinstance(row, dict) else row[0]
+    return cur.lastrowid
 
 
 def hash_password(password: str) -> str:
@@ -47,111 +117,186 @@ def hash_password(password: str) -> str:
 
 
 def init_db():
+    pg = _is_pg()
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("PRAGMA journal_mode=WAL;")
+    cur  = _cursor(conn)
 
-    # users table
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            first_name TEXT    NOT NULL,
-            last_name  TEXT    NOT NULL,
-            username   TEXT    NOT NULL UNIQUE,
-            email      TEXT    NOT NULL UNIQUE,
-            role       TEXT    NOT NULL DEFAULT 'analyst',
-            password   TEXT    NOT NULL,
-            created_at TEXT    NOT NULL
-        )
-    """)
+    if not pg:
+        cur.execute("PRAGMA journal_mode=WAL;")
 
-    # network_logs table
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS network_logs (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            device     TEXT    NOT NULL,
-            ip         TEXT    NOT NULL,
-            status     TEXT    NOT NULL CHECK(status IN ('Online','Offline')),
-            latency_ms REAL    NOT NULL,
-            timestamp  TEXT    NOT NULL
-        )
-    """)
-
-    # devices table (v2 schema with category, criticality,
-    # maintenance mode, and per-device latency thresholds)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS devices (
-            id                          INTEGER PRIMARY KEY AUTOINCREMENT,
-            name                        TEXT    NOT NULL,
-            ip_address                  TEXT    NOT NULL UNIQUE,
-            category                    TEXT    NOT NULL DEFAULT 'General',
-            criticality                 TEXT    NOT NULL DEFAULT 'Medium',
-            is_maintenance              INTEGER NOT NULL DEFAULT 0,
-            maintenance_reason          TEXT    DEFAULT NULL,
-            latency_threshold_ms        REAL    NOT NULL DEFAULT 150.0,
-            critical_latency_threshold_ms REAL  NOT NULL DEFAULT 300.0
-        )
-    """)
-
-    # Create ai_responses table
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS ai_responses (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id     INTEGER NOT NULL,
-            user_query  TEXT    NOT NULL,
-            ai_response TEXT    NOT NULL,
-            timestamp   TEXT    NOT NULL,
-            FOREIGN KEY(user_id) REFERENCES users(id)
-        )
-    """)
-
-    # Create incidents table (tracks outages, high latency, etc.)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS incidents (
-            id                INTEGER PRIMARY KEY AUTOINCREMENT,
-            device_id         INTEGER NOT NULL,
-            incident_type     TEXT    NOT NULL,
-            severity          TEXT    NOT NULL DEFAULT 'Medium',
-            status            TEXT    NOT NULL DEFAULT 'Open',
-            summary           TEXT    NOT NULL,
-            started_at        TEXT    NOT NULL,
-            acknowledged_at   TEXT    DEFAULT NULL,
-            resolved_at       TEXT    DEFAULT NULL,
-            acknowledged_by   INTEGER DEFAULT NULL,
-            resolved_by       INTEGER DEFAULT NULL,
-            resolution_notes  TEXT    DEFAULT NULL,
-            created_at        TEXT    NOT NULL,
-            FOREIGN KEY(device_id)       REFERENCES devices(id) ON DELETE CASCADE,
-            FOREIGN KEY(acknowledged_by) REFERENCES users(id),
-            FOREIGN KEY(resolved_by)     REFERENCES users(id)
-        )
-    """)
-
-    # Create incident_timeline table (audit trail & comments)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS incident_timeline (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            incident_id INTEGER NOT NULL,
-            user_id     INTEGER DEFAULT NULL,
-            source      TEXT    NOT NULL DEFAULT 'system',
-            message     TEXT    NOT NULL,
-            created_at  TEXT    NOT NULL,
-            FOREIGN KEY(incident_id) REFERENCES incidents(id) ON DELETE CASCADE,
-            FOREIGN KEY(user_id)     REFERENCES users(id)
-        )
-    """)
-
-    # Seed default devices if empty
-    cur.execute("SELECT COUNT(*) FROM devices")
-    if cur.fetchone()[0] == 0:
-        cur.executemany("""
-            INSERT INTO devices (name, ip_address)
-            VALUES (?, ?)
-        """, [
-            ("Google DNS", "8.8.8.8"),
-            ("Laptop", "10.82.199.40"),
-            ("My Phone", "10.82.199.254")
-        ])
+    if pg:
+        # PostgreSQL schema (SERIAL, %s placeholders, no FOREIGN KEY enforcement issues)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id         SERIAL PRIMARY KEY,
+                first_name TEXT    NOT NULL,
+                last_name  TEXT    NOT NULL,
+                username   TEXT    NOT NULL UNIQUE,
+                email      TEXT    NOT NULL UNIQUE,
+                role       TEXT    NOT NULL DEFAULT 'analyst',
+                password   TEXT    NOT NULL,
+                created_at TEXT    NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS network_logs (
+                id         SERIAL PRIMARY KEY,
+                device     TEXT    NOT NULL,
+                ip         TEXT    NOT NULL,
+                status     TEXT    NOT NULL CHECK(status IN ('Online','Offline')),
+                latency_ms REAL    NOT NULL,
+                timestamp  TEXT    NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS devices (
+                id                            SERIAL  PRIMARY KEY,
+                name                          TEXT    NOT NULL,
+                ip_address                    TEXT    NOT NULL UNIQUE,
+                category                      TEXT    NOT NULL DEFAULT 'General',
+                criticality                   TEXT    NOT NULL DEFAULT 'Medium',
+                is_maintenance                INTEGER NOT NULL DEFAULT 0,
+                maintenance_reason            TEXT    DEFAULT NULL,
+                latency_threshold_ms          REAL    NOT NULL DEFAULT 150.0,
+                critical_latency_threshold_ms REAL    NOT NULL DEFAULT 300.0
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ai_responses (
+                id          SERIAL  PRIMARY KEY,
+                user_id     INTEGER NOT NULL,
+                user_query  TEXT    NOT NULL,
+                ai_response TEXT    NOT NULL,
+                timestamp   TEXT    NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS incidents (
+                id                SERIAL  PRIMARY KEY,
+                device_id         INTEGER NOT NULL,
+                incident_type     TEXT    NOT NULL,
+                severity          TEXT    NOT NULL DEFAULT 'Medium',
+                status            TEXT    NOT NULL DEFAULT 'Open',
+                summary           TEXT    NOT NULL,
+                started_at        TEXT    NOT NULL,
+                acknowledged_at   TEXT    DEFAULT NULL,
+                resolved_at       TEXT    DEFAULT NULL,
+                acknowledged_by   INTEGER DEFAULT NULL,
+                resolved_by       INTEGER DEFAULT NULL,
+                resolution_notes  TEXT    DEFAULT NULL,
+                created_at        TEXT    NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS incident_timeline (
+                id          SERIAL  PRIMARY KEY,
+                incident_id INTEGER NOT NULL,
+                user_id     INTEGER DEFAULT NULL,
+                source      TEXT    NOT NULL DEFAULT 'system',
+                message     TEXT    NOT NULL,
+                created_at  TEXT    NOT NULL
+            )
+        """)
+        # Seed default devices if empty
+        cur.execute("SELECT COUNT(*) FROM devices")
+        row = cur.fetchone()
+        count = row["count"] if isinstance(row, dict) else row[0]
+        if count == 0:
+            cur.execute("""
+                INSERT INTO devices (name, ip_address) VALUES
+                ('Google DNS', '8.8.8.8'),
+                ('Laptop',     '10.82.199.40'),
+                ('My Phone',   '10.82.199.254')
+            """)
+    else:
+        # SQLite schema
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                first_name TEXT    NOT NULL,
+                last_name  TEXT    NOT NULL,
+                username   TEXT    NOT NULL UNIQUE,
+                email      TEXT    NOT NULL UNIQUE,
+                role       TEXT    NOT NULL DEFAULT 'analyst',
+                password   TEXT    NOT NULL,
+                created_at TEXT    NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS network_logs (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                device     TEXT    NOT NULL,
+                ip         TEXT    NOT NULL,
+                status     TEXT    NOT NULL CHECK(status IN ('Online','Offline')),
+                latency_ms REAL    NOT NULL,
+                timestamp  TEXT    NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS devices (
+                id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+                name                        TEXT    NOT NULL,
+                ip_address                  TEXT    NOT NULL UNIQUE,
+                category                    TEXT    NOT NULL DEFAULT 'General',
+                criticality                 TEXT    NOT NULL DEFAULT 'Medium',
+                is_maintenance              INTEGER NOT NULL DEFAULT 0,
+                maintenance_reason          TEXT    DEFAULT NULL,
+                latency_threshold_ms        REAL    NOT NULL DEFAULT 150.0,
+                critical_latency_threshold_ms REAL  NOT NULL DEFAULT 300.0
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ai_responses (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id     INTEGER NOT NULL,
+                user_query  TEXT    NOT NULL,
+                ai_response TEXT    NOT NULL,
+                timestamp   TEXT    NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES users(id)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS incidents (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id         INTEGER NOT NULL,
+                incident_type     TEXT    NOT NULL,
+                severity          TEXT    NOT NULL DEFAULT 'Medium',
+                status            TEXT    NOT NULL DEFAULT 'Open',
+                summary           TEXT    NOT NULL,
+                started_at        TEXT    NOT NULL,
+                acknowledged_at   TEXT    DEFAULT NULL,
+                resolved_at       TEXT    DEFAULT NULL,
+                acknowledged_by   INTEGER DEFAULT NULL,
+                resolved_by       INTEGER DEFAULT NULL,
+                resolution_notes  TEXT    DEFAULT NULL,
+                created_at        TEXT    NOT NULL,
+                FOREIGN KEY(device_id)       REFERENCES devices(id) ON DELETE CASCADE,
+                FOREIGN KEY(acknowledged_by) REFERENCES users(id),
+                FOREIGN KEY(resolved_by)     REFERENCES users(id)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS incident_timeline (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                incident_id INTEGER NOT NULL,
+                user_id     INTEGER DEFAULT NULL,
+                source      TEXT    NOT NULL DEFAULT 'system',
+                message     TEXT    NOT NULL,
+                created_at  TEXT    NOT NULL,
+                FOREIGN KEY(incident_id) REFERENCES incidents(id) ON DELETE CASCADE,
+                FOREIGN KEY(user_id)     REFERENCES users(id)
+            )
+        """)
+        cur.execute("SELECT COUNT(*) FROM devices")
+        if cur.fetchone()[0] == 0:
+            cur.executemany("""
+                INSERT INTO devices (name, ip_address)
+                VALUES (?, ?)
+            """, [
+                ("Google DNS", "8.8.8.8"),
+                ("Laptop", "10.82.199.40"),
+                ("My Phone", "10.82.199.254")
+            ])
 
     conn.commit()
     conn.close()
@@ -161,8 +306,9 @@ def get_current_user():
     if "user_id" not in session:
         return None
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("SELECT * FROM users WHERE id = ?", (session["user_id"],))
+    cur  = _cursor(conn)
+    ph   = _ph()
+    _execute(cur, f"SELECT * FROM users WHERE id = {ph}", (session["user_id"],))
     row = cur.fetchone()
     conn.close()
     return dict(row) if row else None
@@ -224,9 +370,10 @@ def login():
             return render_template("login.html")
 
         conn = get_db()
-        cur  = conn.cursor()
-        cur.execute(
-            "SELECT * FROM users WHERE username = ? OR email = ?",
+        cur  = _cursor(conn)
+        ph   = _ph()
+        _execute(cur, 
+            f"SELECT * FROM users WHERE username = {ph} OR email = {ph}",
             (username, username)
         )
         user = cur.fetchone()
@@ -275,17 +422,19 @@ def register():
             return render_template("register.html")
 
         conn = get_db()
-        cur  = conn.cursor()
+        cur  = _cursor(conn)
+        ph   = _ph()
         try:
             # Safe bootstrap check: First user registered is Admin, all subsequent users are Analyst
-            cur.execute("SELECT COUNT(*) FROM users")
-            user_count = cur.fetchone()[0]
+            _execute(cur, "SELECT COUNT(*) FROM users")
+            row = cur.fetchone()
+            user_count = row["count"] if isinstance(row, dict) else row[0]
             assigned_role = "admin" if user_count == 0 else "analyst"
 
-            cur.execute("""
+            _execute(cur, f"""
                 INSERT INTO users
                   (first_name, last_name, username, email, role, password, created_at)
-                VALUES (?,?,?,?,?,?,?)
+                VALUES ({ph},{ph},{ph},{ph},{ph},{ph},{ph})
             """, (
                 first_name, last_name, username, email,
                 assigned_role, hash_password(password),
@@ -297,8 +446,12 @@ def register():
             else:
                 flash("Analyst account created! You can now log in.", "success")
             return redirect(url_for("login"))
-        except sqlite3.IntegrityError:
-            flash("Username or email already exists.", "error")
+        except Exception as exc:
+            conn.rollback()
+            if _is_duplicate_error(exc):
+                flash("Username or email already exists.", "error")
+            else:
+                raise
         finally:
             conn.close()
 
@@ -332,8 +485,8 @@ def index():
 @login_required
 def api_stats():
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
+    cur  = _cursor(conn)
+    _execute(cur, """
         SELECT AVG(latency_ms) AS avg_latency,
                SUM(CASE WHEN status='Online'  THEN 1 ELSE 0 END) AS online_count,
                SUM(CASE WHEN status='Offline' THEN 1 ELSE 0 END) AS offline_count
@@ -348,19 +501,20 @@ def api_stats():
         )
     """)
     row     = cur.fetchone()
-    online  = row["online_count"]  or 0
-    offline = row["offline_count"] or 0
+    online  = (row["online_count"]  or 0) if row else 0
+    offline = (row["offline_count"] or 0) if row else 0
     status  = ("Operational" if offline == 0
                else "Degraded" if online >= offline
                else "Critical")
 
     # Get dynamic device count from devices table
-    cur.execute("SELECT COUNT(*) FROM devices")
-    device_count = cur.fetchone()[0] or 0
+    _execute(cur, "SELECT COUNT(*) FROM devices")
+    r2 = cur.fetchone()
+    device_count = (r2["count"] if isinstance(r2, dict) else r2[0]) or 0
 
     conn.close()
     return jsonify({
-        "avg_latency":    round(row["avg_latency"] or 0, 2),
+        "avg_latency":    round((row["avg_latency"] or 0) if row else 0, 2),
         "device_count":   device_count,
         "current_status": status,
         "online_count":   online,
@@ -372,8 +526,8 @@ def api_stats():
 @login_required
 def api_logs():
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
+    cur  = _cursor(conn)
+    _execute(cur, """
         SELECT device, ip, status, latency_ms, timestamp
         FROM network_logs
         WHERE EXISTS (
@@ -393,8 +547,8 @@ def api_logs():
 @login_required
 def api_devices():
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
+    cur  = _cursor(conn)
+    _execute(cur, """
         SELECT id, name, ip_address, category, criticality, 
                is_maintenance, maintenance_reason, 
                latency_threshold_ms, critical_latency_threshold_ms 
@@ -410,8 +564,8 @@ def api_devices():
 @login_required
 def api_latency_history():
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
+    cur  = _cursor(conn)
+    _execute(cur, """
         SELECT device, latency_ms, timestamp
         FROM network_logs
         WHERE EXISTS (
@@ -435,8 +589,8 @@ def api_chat_history():
     if not user:
         return jsonify([])
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
+    cur  = _cursor(conn)
+    _execute(cur, """
         SELECT user_query, ai_response, timestamp
         FROM ai_responses
         WHERE user_id = ?
@@ -554,9 +708,9 @@ def add_device():
         return jsonify({"error": error}), 400
 
     conn = get_db()
-    cur  = conn.cursor()
+    cur  = _cursor(conn)
     try:
-        cur.execute("""
+        _execute(cur, """
             INSERT INTO devices (
                 name, ip_address, category, criticality,
                 is_maintenance, maintenance_reason,
@@ -573,7 +727,7 @@ def add_device():
             cleaned["critical_latency_threshold_ms"]
         ))
         conn.commit()
-        new_id = cur.lastrowid
+        new_id = _lastrowid(cur, conn)
         conn.close()
         return jsonify({
             "success": True,
@@ -581,6 +735,7 @@ def add_device():
             "id": new_id
         }), 201
     except sqlite3.IntegrityError:
+        conn.rollback()
         conn.close()
         return jsonify({"error": f"A device with this IP Address ('{cleaned['ip_address']}') already exists."}), 400
 
@@ -589,9 +744,9 @@ def add_device():
 @admin_required
 def edit_device(device_id):
     conn = get_db()
-    cur  = conn.cursor()
+    cur  = _cursor(conn)
 
-    cur.execute("SELECT * FROM devices WHERE id = ?", (device_id,))
+    _execute(cur, "SELECT * FROM devices WHERE id = ?", (device_id,))
     existing = cur.fetchone()
     if not existing:
         conn.close()
@@ -609,7 +764,7 @@ def edit_device(device_id):
         return jsonify({"error": error}), 400
 
     try:
-        cur.execute("""
+        _execute(cur, """
             UPDATE devices 
             SET name = ?, ip_address = ?, category = ?, criticality = ?,
                 is_maintenance = ?, maintenance_reason = ?,
@@ -630,6 +785,7 @@ def edit_device(device_id):
         conn.close()
         return jsonify({"success": True, "message": f"Device '{cleaned['name']}' updated successfully!"})
     except sqlite3.IntegrityError:
+        conn.rollback()
         conn.close()
         return jsonify({"error": f"A device with this IP Address ('{cleaned['ip_address']}') already exists."}), 400
 
@@ -638,17 +794,17 @@ def edit_device(device_id):
 @admin_required
 def delete_device(device_id):
     conn = get_db()
-    cur  = conn.cursor()
+    cur  = _cursor(conn)
 
-    cur.execute("SELECT id, name FROM devices WHERE id = ?", (device_id,))
+    _execute(cur, "SELECT id, name FROM devices WHERE id = ?", (device_id,))
     dev = cur.fetchone()
     if not dev:
         conn.close()
         return jsonify({"error": f"Device with ID {device_id} not found."}), 404
 
     # Requirement 1: Protect existing incident history when deleting devices
-    cur.execute("SELECT COUNT(*) FROM incidents WHERE device_id = ?", (device_id,))
-    incident_count = cur.fetchone()[0]
+    _execute(cur, "SELECT COUNT(*) FROM incidents WHERE device_id = ?", (device_id,))
+    incident_count = _fetchone_count(cur)
     if incident_count > 0:
         conn.close()
         return jsonify({
@@ -659,7 +815,7 @@ def delete_device(device_id):
             )
         }), 400
 
-    cur.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+    _execute(cur, "DELETE FROM devices WHERE id = ?", (device_id,))
     conn.commit()
     conn.close()
     return jsonify({"success": True, "message": f"Device '{dev['name']}' deleted successfully!"})
@@ -681,7 +837,7 @@ def api_incidents():
     device_id_filter = request.args.get("device_id", "").strip()
 
     conn = get_db()
-    cur  = conn.cursor()
+    cur  = _cursor(conn)
 
     query = """
         SELECT i.id, i.device_id, i.incident_type, i.severity, i.status, i.summary,
@@ -727,7 +883,7 @@ def api_incidents():
           i.id DESC
     """
 
-    cur.execute(query, tuple(params))
+    _execute(cur, query, tuple(params))
     rows = [dict(r) for r in cur.fetchall()]
     conn.close()
     return jsonify(rows)
@@ -740,14 +896,14 @@ def api_incident_timeline(incident_id):
     Return the audit timeline for an incident in chronological order.
     """
     conn = get_db()
-    cur  = conn.cursor()
+    cur  = _cursor(conn)
 
-    cur.execute("SELECT id FROM incidents WHERE id = ?", (incident_id,))
+    _execute(cur, "SELECT id FROM incidents WHERE id = ?", (incident_id,))
     if not cur.fetchone():
         conn.close()
         return jsonify({"error": f"Incident with ID {incident_id} not found."}), 404
 
-    cur.execute("""
+    _execute(cur, """
         SELECT t.id, t.incident_id, t.user_id, t.source, t.message, t.created_at,
                u.username, u.first_name, u.last_name, u.role,
                CASE 
@@ -774,9 +930,9 @@ def api_acknowledge_incident(incident_id):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     conn = get_db()
-    cur  = conn.cursor()
+    cur  = _cursor(conn)
 
-    cur.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,))
+    _execute(cur, "SELECT * FROM incidents WHERE id = ?", (incident_id,))
     inc = cur.fetchone()
     if not inc:
         conn.close()
@@ -796,7 +952,7 @@ def api_acknowledge_incident(incident_id):
         })
 
     # Update incident to Acknowledged
-    cur.execute("""
+    _execute(cur, """
         UPDATE incidents
         SET status = 'Acknowledged', acknowledged_at = ?, acknowledged_by = ?
         WHERE id = ?
@@ -804,7 +960,7 @@ def api_acknowledge_incident(incident_id):
 
     # Audit timeline entry
     author_name = f"{user['first_name']} {user['last_name']}"
-    cur.execute("""
+    _execute(cur, """
         INSERT INTO incident_timeline (incident_id, user_id, source, message, created_at)
         VALUES (?, ?, 'user', ?, ?)
     """, (
@@ -838,9 +994,9 @@ def api_resolve_incident(incident_id):
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_db()
-    cur  = conn.cursor()
+    cur  = _cursor(conn)
 
-    cur.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,))
+    _execute(cur, "SELECT * FROM incidents WHERE id = ?", (incident_id,))
     inc = cur.fetchone()
     if not inc:
         conn.close()
@@ -853,14 +1009,14 @@ def api_resolve_incident(incident_id):
 
     safe_notes = html.escape(notes)
 
-    cur.execute("""
+    _execute(cur, """
         UPDATE incidents
         SET status = 'Resolved', resolved_at = ?, resolved_by = ?, resolution_notes = ?
         WHERE id = ?
     """, (now_str, user["id"], safe_notes, incident_id))
 
     author_name = f"{user['first_name']} {user['last_name']}"
-    cur.execute("""
+    _execute(cur, """
         INSERT INTO incident_timeline (incident_id, user_id, source, message, created_at)
         VALUES (?, ?, 'user', ?, ?)
     """, (
@@ -895,9 +1051,9 @@ def api_add_incident_note(incident_id):
         return jsonify({"error": "Investigation note cannot exceed 1000 characters."}), 400
 
     conn = get_db()
-    cur  = conn.cursor()
+    cur  = _cursor(conn)
 
-    cur.execute("SELECT id FROM incidents WHERE id = ?", (incident_id,))
+    _execute(cur, "SELECT id FROM incidents WHERE id = ?", (incident_id,))
     if not cur.fetchone():
         conn.close()
         return jsonify({"error": f"Incident with ID {incident_id} not found."}), 404
@@ -905,12 +1061,12 @@ def api_add_incident_note(incident_id):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     safe_note = html.escape(note)
 
-    cur.execute("""
+    _execute(cur, """
         INSERT INTO incident_timeline (incident_id, user_id, source, message, created_at)
         VALUES (?, ?, 'user', ?, ?)
     """, (incident_id, user["id"], safe_note, now_str))
 
-    new_timeline_id = cur.lastrowid
+    new_timeline_id = _lastrowid(cur, conn)
     conn.commit()
     conn.close()
 
@@ -932,8 +1088,8 @@ def api_users():
     List registered users without exposing password hashes or secrets.
     """
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
+    cur  = _cursor(conn)
+    _execute(cur, """
         SELECT id, first_name, last_name, username, email, role, created_at
         FROM users
         ORDER BY id ASC
@@ -957,9 +1113,9 @@ def api_update_user_role(target_user_id):
         return jsonify({"error": "Invalid role. Role must be 'admin' or 'analyst'."}), 400
 
     conn = get_db()
-    cur  = conn.cursor()
+    cur  = _cursor(conn)
 
-    cur.execute("SELECT id, username, role FROM users WHERE id = ?", (target_user_id,))
+    _execute(cur, "SELECT id, username, role FROM users WHERE id = ?", (target_user_id,))
     target = cur.fetchone()
     if not target:
         conn.close()
@@ -972,15 +1128,15 @@ def api_update_user_role(target_user_id):
 
     # Protect last remaining Administrator from demotion
     if target["role"] == "admin" and new_role != "admin":
-        cur.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'")
-        admin_count = cur.fetchone()[0]
+        _execute(cur, "SELECT COUNT(*) FROM users WHERE role = 'admin'")
+        admin_count = _fetchone_count(cur)
         if admin_count <= 1:
             conn.close()
             return jsonify({
                 "error": "Cannot demote the last remaining Administrator. At least one Administrator account must exist."
             }), 400
 
-    cur.execute("UPDATE users SET role = ? WHERE id = ?", (new_role, target_user_id))
+    _execute(cur, "UPDATE users SET role = ? WHERE id = ?", (new_role, target_user_id))
     conn.commit()
     conn.close()
 
@@ -1009,9 +1165,9 @@ def api_delete_user(target_user_id):
         }), 400
 
     conn = get_db()
-    cur  = conn.cursor()
+    cur  = _cursor(conn)
 
-    cur.execute("SELECT id, username, role FROM users WHERE id = ?", (target_user_id,))
+    _execute(cur, "SELECT id, username, role FROM users WHERE id = ?", (target_user_id,))
     target = cur.fetchone()
     if not target:
         conn.close()
@@ -1021,8 +1177,8 @@ def api_delete_user(target_user_id):
 
     # Rule 2: Prevent deletion of last Administrator
     if target["role"] == "admin":
-        cur.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'")
-        admin_count = cur.fetchone()[0]
+        _execute(cur, "SELECT COUNT(*) FROM users WHERE role = 'admin'")
+        admin_count = _fetchone_count(cur)
         if admin_count <= 1:
             conn.close()
             return jsonify({
@@ -1030,14 +1186,14 @@ def api_delete_user(target_user_id):
             }), 400
 
     # Rule 3: Check dependent historical records to protect audit integrity
-    cur.execute("SELECT COUNT(*) FROM incidents WHERE acknowledged_by = ? OR resolved_by = ?", (target_user_id, target_user_id))
-    inc_history = cur.fetchone()[0]
+    _execute(cur, "SELECT COUNT(*) FROM incidents WHERE acknowledged_by = ? OR resolved_by = ?", (target_user_id, target_user_id))
+    inc_history = _fetchone_count(cur)
 
-    cur.execute("SELECT COUNT(*) FROM incident_timeline WHERE user_id = ?", (target_user_id,))
-    timeline_history = cur.fetchone()[0]
+    _execute(cur, "SELECT COUNT(*) FROM incident_timeline WHERE user_id = ?", (target_user_id,))
+    timeline_history = _fetchone_count(cur)
 
-    cur.execute("SELECT COUNT(*) FROM ai_responses WHERE user_id = ?", (target_user_id,))
-    ai_history = cur.fetchone()[0]
+    _execute(cur, "SELECT COUNT(*) FROM ai_responses WHERE user_id = ?", (target_user_id,))
+    ai_history = _fetchone_count(cur)
 
     total_history = inc_history + timeline_history + ai_history
     if total_history > 0:
@@ -1050,7 +1206,7 @@ def api_delete_user(target_user_id):
             )
         }), 400
 
-    cur.execute("DELETE FROM users WHERE id = ?", (target_user_id,))
+    _execute(cur, "DELETE FROM users WHERE id = ?", (target_user_id,))
     conn.commit()
     conn.close()
 
@@ -1075,8 +1231,8 @@ def api_chat():
 
     # Fetch last 30 network events
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
+    cur  = _cursor(conn)
+    _execute(cur, """
         SELECT timestamp, device, ip, status, latency_ms
         FROM network_logs
         WHERE EXISTS (
@@ -1126,8 +1282,8 @@ def api_chat():
     # Save query and AI response to history
     if user:
         conn = get_db()
-        cur  = conn.cursor()
-        cur.execute("""
+        cur  = _cursor(conn)
+        _execute(cur, """
             INSERT INTO ai_responses (user_id, user_query, ai_response, timestamp)
             VALUES (?, ?, ?, ?)
         """, (user["id"], user_query, reply, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
@@ -1172,7 +1328,7 @@ def _run_safe_scan() -> list:
 def api_admin_db_inspect():
     """Allow Admin to inspect live SQLite tables in the browser (no paid Shell needed)."""
     conn = get_db()
-    cur = conn.cursor()
+    cur = _cursor(conn)
     try:
         tables = {}
         queries = {
@@ -1184,14 +1340,14 @@ def api_admin_db_inspect():
             "ai_responses": "SELECT id, user_id, user_query, timestamp FROM ai_responses ORDER BY id DESC LIMIT 20",
         }
         for name, sql in queries.items():
-            cur.execute(f"SELECT COUNT(*) FROM {name}")
-            total = cur.fetchone()[0]
-            cur.execute(sql)
+            _execute(cur, f"SELECT COUNT(*) FROM {name}")
+            total = _fetchone_count(cur)
+            _execute(cur, sql)
             tables[name] = {
                 "total_rows": total,
                 "rows": [dict(r) for r in cur.fetchall()],
             }
-        return jsonify({"db_path": DB_PATH, "tables": tables})
+        return jsonify({"db_path": ("PostgreSQL (Supabase)" if _is_pg() else DB_PATH), "tables": tables})
     finally:
         conn.close()
 
@@ -1199,7 +1355,9 @@ def api_admin_db_inspect():
 @app.route("/api/admin/db/download", methods=["GET"])
 @admin_required
 def api_admin_db_download():
-    """Allow Admin to download the SQLite database file from Render."""
+    """Allow Admin to download the SQLite database file (local dev only)."""
+    if _is_pg():
+        return jsonify({"error": "Database download is not available when using PostgreSQL. Use Supabase dashboard instead."}), 400
     if not os.path.exists(DB_PATH):
         return jsonify({"error": "Database file not found."}), 404
     return send_file(DB_PATH, as_attachment=True, download_name="network_monitor.db")
@@ -1236,8 +1394,8 @@ def api_agent_devices():
         return jsonify({"error": "Unauthorized monitor agent."}), 401
 
     conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
+    cur = _cursor(conn)
+    _execute(cur, """
         SELECT id, name, ip_address, category, criticality,
                is_maintenance, maintenance_reason,
                latency_threshold_ms, critical_latency_threshold_ms

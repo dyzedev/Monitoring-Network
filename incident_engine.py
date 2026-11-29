@@ -24,6 +24,42 @@ logger = logging.getLogger("NetGuard.IncidentEngine")
 VALID_SEVERITIES = ["Low", "Medium", "High", "Critical"]
 VALID_STATUSES = ["Open", "Acknowledged", "Resolved"]
 
+# Detect PostgreSQL mode
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+
+
+def _is_pg():
+    """Return True when running against PostgreSQL (Supabase on Render)."""
+    return bool(DATABASE_URL)
+
+
+def _cursor(conn):
+    """Return a dict-row cursor regardless of DB backend."""
+    if _is_pg():
+        import psycopg2.extras
+        return conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    return conn.cursor()
+
+
+def _execute(cur, sql, params=None):
+    """Execute SQL, auto-converting ? placeholders to %s for PostgreSQL."""
+    if _is_pg():
+        sql = sql.replace("?", "%s")
+    if params is not None:
+        cur.execute(sql, params)
+    else:
+        cur.execute(sql)
+    return cur
+
+
+def _lastrowid(cur, conn):
+    """Get the last inserted row ID, compatible with both SQLite and PostgreSQL."""
+    if _is_pg():
+        cur.execute("SELECT lastval()")
+        row = cur.fetchone()
+        return row["lastval"] if isinstance(row, dict) else row[0]
+    return cur.lastrowid
+
 
 def evaluate_device_condition(status: str, latency_ms: float,
                               warn_threshold: float,
@@ -64,7 +100,7 @@ def get_incident_severity_for_outage(device_criticality: str) -> str:
     return crit if crit in VALID_SEVERITIES else "Medium"
 
 
-def process_device_telemetry(conn: sqlite3.Connection, device: dict,
+def process_device_telemetry(conn, device: dict,
                              status: str, latency_ms: float,
                              timestamp: str = None) -> list:
     """
@@ -116,10 +152,10 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
     condition = evaluate_device_condition(status, latency_ms, warn_thresh, crit_thresh)
     events = []
 
-    cur = conn.cursor()
+    cur = _cursor(conn)
 
     # Query active incidents for this device (Open or Acknowledged)
-    cur.execute("""
+    _execute(cur, """
         SELECT id, device_id, incident_type, severity, status, summary, started_at
         FROM incidents
         WHERE device_id = ? AND status IN ('Open', 'Acknowledged')
@@ -138,25 +174,25 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
         # If healthy, we still resolve any pre-maintenance incidents
         if condition == "NORMAL":
             if active_offline:
-                cur.execute("""
+                _execute(cur, """
                     UPDATE incidents
                     SET status = 'Resolved', resolved_at = ?,
                         resolution_notes = 'Device recovered during maintenance window.'
                     WHERE id = ?
                 """, (timestamp, active_offline["id"]))
-                cur.execute("""
+                _execute(cur, """
                     INSERT INTO incident_timeline (incident_id, source, message, created_at)
                     VALUES (?, 'system', 'Device confirmed online during maintenance window.', ?)
                 """, (active_offline["id"], timestamp))
 
             if active_latency:
-                cur.execute("""
+                _execute(cur, """
                     UPDATE incidents
                     SET status = 'Resolved', resolved_at = ?,
                         resolution_notes = 'Latency normalized during maintenance window.'
                     WHERE id = ?
                 """, (timestamp, active_latency["id"]))
-                cur.execute("""
+                _execute(cur, """
                     INSERT INTO incident_timeline (incident_id, source, message, created_at)
                     VALUES (?, 'system', 'Latency normalized during maintenance window.', ?)
                 """, (active_latency["id"], timestamp))
@@ -170,13 +206,13 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
     if condition == "OFFLINE":
         # Resolve active latency incident if any (since state transitioned to offline)
         if active_latency:
-            cur.execute("""
+            _execute(cur, """
                 UPDATE incidents
                 SET status = 'Resolved', resolved_at = ?,
                     resolution_notes = 'Superseded: Device transitioned to Offline state.'
                 WHERE id = ?
             """, (timestamp, active_latency["id"]))
-            cur.execute("""
+            _execute(cur, """
                 INSERT INTO incident_timeline (incident_id, source, message, created_at)
                 VALUES (?, 'system', 'Latency incident closed as device went offline.', ?)
             """, (active_latency["id"], timestamp))
@@ -192,15 +228,15 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
             f"Device '{device_name}' ({ip_address}) is offline. "
             f"Automated ping probe failed."
         )
-        cur.execute("""
+        _execute(cur, """
             INSERT INTO incidents (
                 device_id, incident_type, severity, status, summary,
                 started_at, created_at
             ) VALUES (?, 'Device Offline', ?, 'Open', ?, ?, ?)
         """, (device_id, severity, summary, timestamp, timestamp))
-        inc_id = cur.lastrowid
+        inc_id = _lastrowid(cur, conn)
 
-        cur.execute("""
+        _execute(cur, """
             INSERT INTO incident_timeline (incident_id, source, message, created_at)
             VALUES (?, 'system', ?, ?)
         """, (
@@ -226,7 +262,7 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
     # ─────────────────────────────────────────────────────────────
     if active_offline:
         # Device recovered to online state
-        cur.execute("""
+        _execute(cur, """
             UPDATE incidents
             SET status = 'Resolved', resolved_at = ?,
                 resolution_notes = ?
@@ -236,7 +272,7 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
             f"Device recovered to online state. Probe measured latency: {latency_ms} ms.",
             active_offline["id"]
         ))
-        cur.execute("""
+        _execute(cur, """
             INSERT INTO incident_timeline (incident_id, source, message, created_at)
             VALUES (?, 'system', ?, ?)
         """, (
@@ -260,7 +296,7 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
         if active_latency:
             if active_latency["severity"] != "Critical":
                 # Escalation from Warning to Critical
-                cur.execute("""
+                _execute(cur, """
                     UPDATE incidents
                     SET severity = 'Critical',
                         summary = ?
@@ -270,7 +306,7 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
                     f"{latency_ms} ms exceeds critical threshold ({crit_thresh} ms).",
                     active_latency["id"]
                 ))
-                cur.execute("""
+                _execute(cur, """
                     INSERT INTO incident_timeline (incident_id, source, message, created_at)
                     VALUES (?, 'system', ?, ?)
                 """, (
@@ -300,15 +336,15 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
                 f"Critical latency on '{device_name}' ({ip_address}): "
                 f"{latency_ms} ms exceeds critical threshold ({crit_thresh} ms)."
             )
-            cur.execute("""
+            _execute(cur, """
                 INSERT INTO incidents (
                     device_id, incident_type, severity, status, summary,
                     started_at, created_at
                 ) VALUES (?, 'High Latency', 'Critical', 'Open', ?, ?, ?)
             """, (device_id, summary, timestamp, timestamp))
-            inc_id = cur.lastrowid
+            inc_id = _lastrowid(cur, conn)
 
-            cur.execute("""
+            _execute(cur, """
                 INSERT INTO incident_timeline (incident_id, source, message, created_at)
                 VALUES (?, 'system', ?, ?)
             """, (
@@ -344,15 +380,15 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
                 f"Elevated latency on '{device_name}' ({ip_address}): "
                 f"{latency_ms} ms exceeds warning threshold ({warn_thresh} ms)."
             )
-            cur.execute("""
+            _execute(cur, """
                 INSERT INTO incidents (
                     device_id, incident_type, severity, status, summary,
                     started_at, created_at
                 ) VALUES (?, 'High Latency', ?, 'Open', ?, ?, ?)
             """, (device_id, severity, summary, timestamp, timestamp))
-            inc_id = cur.lastrowid
+            inc_id = _lastrowid(cur, conn)
 
-            cur.execute("""
+            _execute(cur, """
                 INSERT INTO incident_timeline (incident_id, source, message, created_at)
                 VALUES (?, 'system', ?, ?)
             """, (
@@ -379,7 +415,7 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
     if condition == "NORMAL":
         if active_latency:
             # Latency resolved back to normal range
-            cur.execute("""
+            _execute(cur, """
                 UPDATE incidents
                 SET status = 'Resolved', resolved_at = ?,
                     resolution_notes = ?
@@ -389,7 +425,7 @@ def process_device_telemetry(conn: sqlite3.Connection, device: dict,
                 f"Latency normalized to {latency_ms} ms (below warning threshold {warn_thresh} ms).",
                 active_latency["id"]
             ))
-            cur.execute("""
+            _execute(cur, """
                 INSERT INTO incident_timeline (incident_id, source, message, created_at)
                 VALUES (?, 'system', ?, ?)
             """, (

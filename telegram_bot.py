@@ -13,8 +13,8 @@ from telegram.ext import (
 )
 from telegram.constants import ParseMode
 
-# Import database connection factory from the main web application
-from app import get_db  # noqa: E402
+# Import database connection factory and helpers from the main web application
+from app import get_db, _cursor, _execute  # noqa: E402
 import incident_engine
 
 # Load configuration variables from .env file (absolute path for PythonAnywhere)
@@ -106,8 +106,8 @@ def db_get_stats() -> dict:
     Returns online_count, offline_count, avg_latency, overall_status, maintenance_count.
     """
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
+    cur  = _cursor(conn)
+    _execute(cur, """
         SELECT AVG(latency_ms)                                      AS avg_latency,
                SUM(CASE WHEN status='Online'  THEN 1 ELSE 0 END)   AS online_count,
                SUM(CASE WHEN status='Offline' THEN 1 ELSE 0 END)   AS offline_count
@@ -129,10 +129,10 @@ def db_get_stats() -> dict:
                else "Critical")
 
     # Get device count and maintenance count
-    cur.execute("SELECT COUNT(*), SUM(CASE WHEN is_maintenance=1 THEN 1 ELSE 0 END) FROM devices")
+    _execute(cur, "SELECT COUNT(*) AS total_devices, SUM(CASE WHEN is_maintenance=1 THEN 1 ELSE 0 END) AS maint_count FROM devices")
     d_row = cur.fetchone()
-    total_devices = (d_row[0] if d_row else 0) or 0
-    maint_count   = (d_row[1] if d_row else 0) or 0
+    total_devices = (d_row["total_devices"] if d_row else 0) or 0
+    maint_count   = (d_row["maint_count"] if d_row else 0) or 0
 
     conn.close()
     return {
@@ -151,8 +151,8 @@ def db_get_latest_per_device() -> list:
     Includes category, criticality, is_maintenance, thresholds, and last ping status.
     """
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
+    cur  = _cursor(conn)
+    _execute(cur, """
         SELECT d.id AS device_id, d.name AS device, d.ip_address AS ip,
                d.category, d.criticality, d.is_maintenance, d.maintenance_reason,
                d.latency_threshold_ms, d.critical_latency_threshold_ms,
@@ -177,16 +177,16 @@ def db_get_today_summary() -> dict:
     """
     today = date.today().strftime("%Y-%m-%d")
     conn  = get_db()
-    cur   = conn.cursor()
+    cur   = _cursor(conn)
 
     # Aggregate stats for today
-    cur.execute("""
+    _execute(cur, """
         SELECT
             COUNT(DISTINCT device)                                          AS total_devices,
             SUM(CASE WHEN status = 'Online'  THEN 1 ELSE 0 END)            AS online_checks,
             SUM(CASE WHEN status = 'Offline' THEN 1 ELSE 0 END)            AS offline_checks,
-            ROUND(AVG(latency_ms), 2)                                       AS avg_latency,
-            ROUND(MAX(latency_ms), 2)                                       AS max_latency,
+            AVG(latency_ms)                                                 AS avg_latency,
+            MAX(latency_ms)                                                 AS max_latency,
             SUM(CASE WHEN latency_ms > ? THEN 1 ELSE 0 END)                AS high_latency_events,
             COUNT(*)                                                         AS total_checks
         FROM network_logs
@@ -200,7 +200,7 @@ def db_get_today_summary() -> dict:
     row = cur.fetchone()
 
     # Count offline incidents: transitions from Online -> Offline per device
-    cur.execute("""
+    _execute(cur, """
         SELECT COUNT(*) AS offline_incidents
         FROM (
             SELECT device,
@@ -219,7 +219,7 @@ def db_get_today_summary() -> dict:
     incident_row = cur.fetchone()
 
     # Count recovery events: transitions from Offline -> Online per device
-    cur.execute("""
+    _execute(cur, """
         SELECT COUNT(*) AS recovery_events
         FROM (
             SELECT device,
@@ -244,8 +244,8 @@ def db_get_today_summary() -> dict:
         "total_devices":       row["total_devices"]    or 0,
         "online_checks":       row["online_checks"]    or 0,
         "offline_checks":      row["offline_checks"]   or 0,
-        "avg_latency":         row["avg_latency"]      or 0.0,
-        "max_latency":         row["max_latency"]      or 0.0,
+        "avg_latency":         round(row["avg_latency"] or 0.0, 2),
+        "max_latency":         round(row["max_latency"] or 0.0, 2),
         "high_latency_events": row["high_latency_events"] or 0,
         "total_checks":        row["total_checks"]     or 1,
         "offline_incidents":   incident_row["offline_incidents"]  or 0,
@@ -258,8 +258,8 @@ def db_get_device_logs(device_name: str, limit: int = 30) -> list:
     Fetch the last N log entries for a specific device by name.
     """
     conn = get_db()
-    cur  = conn.cursor()
-    cur.execute("""
+    cur  = _cursor(conn)
+    _execute(cur, """
         SELECT timestamp, device, ip, status, latency_ms
         FROM network_logs
         WHERE LOWER(device) = LOWER(?)
