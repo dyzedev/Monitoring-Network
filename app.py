@@ -46,15 +46,13 @@ def _is_pg():
 def get_db():
     """
     Return an open database connection.
-    - PostgreSQL (psycopg2 RealDictCursor) when DATABASE_URL is set.
+    - PostgreSQL (psycopg 3 dict_row) when DATABASE_URL is set.
     - SQLite with Row factory for local development.
     """
     if _is_pg():
-        import psycopg2
-        import psycopg2.extras
-        conn = psycopg2.connect(DATABASE_URL, connect_timeout=10)
-        conn.autocommit = False
-        return conn
+        import psycopg
+        from psycopg.rows import dict_row
+        return psycopg.connect(DATABASE_URL, connect_timeout=10, row_factory=dict_row)
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
     return conn
@@ -62,9 +60,6 @@ def get_db():
 
 def _cursor(conn):
     """Return a dict-row cursor regardless of DB backend."""
-    if _is_pg():
-        import psycopg2.extras
-        return conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     return conn.cursor()
 
 
@@ -76,8 +71,8 @@ def _ph():
 def _is_duplicate_error(exc) -> bool:
     """Return True when the exception represents a unique-constraint violation."""
     if _is_pg():
-        import psycopg2
-        return isinstance(exc, psycopg2.errors.UniqueViolation)
+        import psycopg.errors
+        return isinstance(exc, psycopg.errors.UniqueViolation)
     return isinstance(exc, sqlite3.IntegrityError)
 
 

@@ -35,9 +35,6 @@ def _is_pg():
 
 def _cursor(conn):
     """Return a dict-row cursor regardless of DB backend."""
-    if _is_pg():
-        import psycopg2.extras
-        return conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     return conn.cursor()
 
 

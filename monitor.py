@@ -39,11 +39,9 @@ def _is_pg():
 def get_db_connection(db_path: str = None):
     """Create a database connection (PostgreSQL or SQLite) with dict-row support."""
     if _is_pg():
-        import psycopg2
-        import psycopg2.extras
-        conn = psycopg2.connect(DATABASE_URL, connect_timeout=10)
-        conn.autocommit = False
-        return conn
+        import psycopg
+        from psycopg.rows import dict_row
+        return psycopg.connect(DATABASE_URL, connect_timeout=10, row_factory=dict_row)
     path = db_path or DB_PATH
     conn = sqlite3.connect(path, timeout=10.0)
     conn.row_factory = sqlite3.Row
@@ -52,9 +50,6 @@ def get_db_connection(db_path: str = None):
 
 def _cursor(conn):
     """Return a dict-row cursor regardless of DB backend."""
-    if _is_pg():
-        import psycopg2.extras
-        return conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     return conn.cursor()
 
 
