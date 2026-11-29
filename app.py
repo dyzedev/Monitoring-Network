@@ -8,7 +8,7 @@ import os
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from functools import wraps
 from flask import (Flask, render_template, jsonify, request,
                    redirect, url_for, session, flash, send_file,
@@ -29,6 +29,12 @@ DB_PATH = os.environ.get("NETGUARD_DB_PATH", os.path.join(BASE_DIR, "network_mon
 
 # Supabase / PostgreSQL support — set DATABASE_URL env var on Render to enable
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+_APP_TZ = timezone(timedelta(hours=int(os.environ.get("APP_TZ_OFFSET_HOURS", "8"))))
+
+
+def _now() -> datetime:
+    """Return current local application time (defaults to Malaysia UTC+8)."""
+    return datetime.now(_APP_TZ)
 
 # Get Groq configuration from environment
 groq_api_key = os.environ.get("GROQ_API_KEY")
@@ -495,7 +501,7 @@ def register():
             """, (
                 first_name, last_name, username, email,
                 assigned_role, hash_password(password),
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                _now().strftime("%Y-%m-%d %H:%M:%S")
             ))
             conn.commit()
             if assigned_role == "admin":
@@ -984,7 +990,7 @@ def api_acknowledge_incident(incident_id):
     Allow authenticated Administrators and Analysts to acknowledge an active incident.
     """
     user = get_current_user()
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = _now().strftime("%Y-%m-%d %H:%M:%S")
 
     conn = get_db()
     cur  = _cursor(conn)
@@ -1049,7 +1055,7 @@ def api_resolve_incident(incident_id):
     if not notes:
         return jsonify({"error": "Resolution notes are required to resolve an incident."}), 400
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = _now().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_db()
     cur  = _cursor(conn)
 
@@ -1115,7 +1121,7 @@ def api_add_incident_note(incident_id):
         conn.close()
         return jsonify({"error": f"Incident with ID {incident_id} not found."}), 404
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = _now().strftime("%Y-%m-%d %H:%M:%S")
     safe_note = html.escape(note)
 
     _execute(cur, """
@@ -1343,13 +1349,13 @@ def api_chat():
         _execute(cur, """
             INSERT INTO ai_responses (user_id, user_query, ai_response, timestamp)
             VALUES (?, ?, ?, ?)
-        """, (user["id"], user_query, reply, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        """, (user["id"], user_query, reply, _now().strftime("%Y-%m-%d %H:%M:%S")))
         conn.commit()
         conn.close()
 
     return jsonify({
         "reply":     reply,
-        "timestamp": datetime.now().strftime("%H:%M:%S")
+        "timestamp": _now().strftime("%H:%M:%S")
     })
 
 # ─────────────────────────────────────────────
@@ -1497,7 +1503,7 @@ def api_agent_telemetry():
                 latency = max(0.0, round(float(probe.get("latency_ms", 0.0)), 2))
             except (TypeError, ValueError):
                 latency = 0.0
-            ts = str(probe.get("timestamp") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))[:19]
+            ts = str(probe.get("timestamp") or _now().strftime("%Y-%m-%d %H:%M:%S"))[:19]
 
             monitor.save_to_db(conn, dev["name"], dev["ip_address"], status, latency, ts)
             recorded += 1

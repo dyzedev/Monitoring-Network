@@ -7,7 +7,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from colorama import Fore, Style, init
 
 from dotenv import load_dotenv
@@ -29,6 +29,12 @@ REMOTE_URL = os.environ.get("NETGUARD_REMOTE_URL", "").strip().rstrip("/")
 AGENT_KEY = os.environ.get("MONITOR_SYNC_KEY") or os.environ.get("SECRET_KEY", "")
 
 _ICMP_AVAILABLE = True
+_APP_TZ = timezone(timedelta(hours=int(os.environ.get("APP_TZ_OFFSET_HOURS", "8"))))
+
+
+def _now() -> datetime:
+    """Return current local application time (defaults to Malaysia UTC+8)."""
+    return datetime.now(_APP_TZ)
 
 
 def _is_pg():
@@ -193,7 +199,7 @@ def save_to_db(conn, name: str, ip: str,
     Persist ping telemetry log into network_logs table.
     Preserves exact historical schema and device/IP correlation.
     """
-    ts = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = timestamp or _now().strftime("%Y-%m-%d %H:%M:%S")
     cur = _cursor(conn)
     _execute(cur, """
         INSERT INTO network_logs (device, ip, status, latency_ms, timestamp)
@@ -221,7 +227,7 @@ def run_remote_monitor_cycle(ping_func=None) -> list:
     (allowing monitoring of private LAN IPs), and push results to the cloud dashboard.
     """
     probe_fn = ping_func or ping_device
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = _now().strftime("%Y-%m-%d %H:%M:%S")
     devices_resp = _remote_request("/api/agent/devices")
     devices = devices_resp.get("devices", [])
 
@@ -280,7 +286,7 @@ def run_monitor_cycle(conn=None, ping_func=None) -> list:
 
     probe_fn = ping_func or ping_device
     cycle_results = []
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = _now().strftime("%Y-%m-%d %H:%M:%S")
 
     try:
         devices = get_devices(conn)

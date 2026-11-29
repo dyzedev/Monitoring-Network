@@ -1,7 +1,14 @@
 import asyncio
 import os
 import sqlite3
-from datetime import datetime, date
+from datetime import datetime, timezone, timedelta
+
+_APP_TZ = timezone(timedelta(hours=int(os.environ.get("APP_TZ_OFFSET_HOURS", "8"))))
+
+
+def _now() -> datetime:
+    """Return current local application time (defaults to Malaysia UTC+8)."""
+    return datetime.now(_APP_TZ)
 
 from dotenv import load_dotenv
 from groq import Groq
@@ -175,7 +182,7 @@ def db_get_today_summary() -> dict:
     Aggregate today's network logs into a compact statistics dictionary.
     This provides metrics for the AI summary generation.
     """
-    today = date.today().strftime("%Y-%m-%d")
+    today = _now().strftime("%Y-%m-%d")
     conn  = get_db()
     cur   = _cursor(conn)
 
@@ -450,7 +457,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
 
         text = (
-            f"📊 Network Status — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"📊 Network Status — {_now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             "══════════════════════════════════\n\n"
             f"🟢  Online devices:      {stats['online_count']}\n"
             f"🔴  Offline devices:     {stats['offline_count']}\n"
@@ -480,7 +487,7 @@ async def cmd_devices(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
 
         lines = [
-            f"🖥️ Monitored Devices — {datetime.now().strftime('%H:%M:%S')}\n"
+            f"🖥️ Monitored Devices — {_now().strftime('%H:%M:%S')}\n"
             "══════════════════════════════════\n"
         ]
         for d in devices:

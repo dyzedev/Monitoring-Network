@@ -16,7 +16,14 @@ import os
 import sqlite3
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
+
+_APP_TZ = timezone(timedelta(hours=int(os.environ.get("APP_TZ_OFFSET_HOURS", "8"))))
+
+
+def _now() -> datetime:
+    """Return current local application time (defaults to Malaysia UTC+8)."""
+    return datetime.now(_APP_TZ)
 
 logger = logging.getLogger("NetGuard.IncidentEngine")
 
@@ -134,7 +141,7 @@ def process_device_telemetry(conn, device: dict,
            adds timeline record, generates LATENCY_RECOVERY event.
     """
     if timestamp is None:
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        timestamp = _now().strftime("%Y-%m-%d %H:%M:%S")
 
     device_id = device.get("id")
     device_name = device.get("name", "Unknown Device")
@@ -460,7 +467,7 @@ def format_telegram_alert(event: dict) -> str:
     ip = device.get("ip_address", "Unknown IP")
     cat = device.get("category", "General")
     crit = device.get("criticality", "Medium")
-    ts = event.get("timestamp", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    ts = event.get("timestamp", _now().strftime("%Y-%m-%d %H:%M:%S"))
     latency = event.get("latency_ms", 0.0)
     thresh = event.get("threshold_ms", 0.0)
 
