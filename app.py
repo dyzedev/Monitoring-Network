@@ -191,7 +191,7 @@ def init_db():
                 last_name  TEXT    NOT NULL,
                 username   TEXT    NOT NULL UNIQUE,
                 email      TEXT    NOT NULL UNIQUE,
-                role       TEXT    NOT NULL DEFAULT 'analyst',
+                role       TEXT    NOT NULL DEFAULT 'user',
                 password   TEXT    NOT NULL,
                 created_at TEXT    NOT NULL
             )
@@ -275,7 +275,7 @@ def init_db():
                 last_name  TEXT    NOT NULL,
                 username   TEXT    NOT NULL UNIQUE,
                 email      TEXT    NOT NULL UNIQUE,
-                role       TEXT    NOT NULL DEFAULT 'analyst',
+                role       TEXT    NOT NULL DEFAULT 'user',
                 password   TEXT    NOT NULL,
                 created_at TEXT    NOT NULL
             )
@@ -355,6 +355,9 @@ def init_db():
                 ("Laptop", "10.82.199.40"),
                 ("My Phone", "10.82.199.254")
             ])
+
+    # Normalize legacy 'analyst' role to 'user' (General User)
+    cur.execute("UPDATE users SET role = 'user' WHERE role = 'analyst'")
 
     conn.commit()
     conn.close()
@@ -466,7 +469,7 @@ def register():
         last_name  = request.form.get("last_name",  "").strip()
         username   = request.form.get("username",   "").strip()
         email      = request.form.get("email",      "").strip()
-        role       = request.form.get("role",       "analyst")
+        role       = request.form.get("role",       "user")
         password   = request.form.get("password",   "")
         confirm    = request.form.get("confirm_password", "")
         terms      = request.form.get("terms")
@@ -488,11 +491,11 @@ def register():
         cur  = _cursor(conn)
         ph   = _ph()
         try:
-            # Safe bootstrap check: First user registered is Admin, all subsequent users are Analyst
+            # Safe bootstrap check: First user registered is Admin, all subsequent users are General User
             _execute(cur, "SELECT COUNT(*) FROM users")
             row = cur.fetchone()
             user_count = row["count"] if isinstance(row, dict) else row[0]
-            assigned_role = "admin" if user_count == 0 else "analyst"
+            assigned_role = "admin" if user_count == 0 else "user"
 
             _execute(cur, f"""
                 INSERT INTO users
@@ -507,7 +510,7 @@ def register():
             if assigned_role == "admin":
                 flash("Initial Administrator account created! You can now log in.", "success")
             else:
-                flash("Analyst account created! You can now log in.", "success")
+                flash("General User account created! You can now log in.", "success")
             return redirect(url_for("login"))
         except Exception as exc:
             conn.rollback()
@@ -1166,14 +1169,16 @@ def api_users():
 @admin_required
 def api_update_user_role(target_user_id):
     """
-    Update a user's role between 'admin' and 'analyst'.
+    Update a user's role between 'admin' and 'user' (General User).
     Prevents demoting the last remaining Administrator.
     """
     data = request.get_json(force=True) if (request.is_json or request.data) else {}
     new_role = str(data.get("role", "")).strip().lower()
+    if new_role == "analyst":
+        new_role = "user"
 
-    if new_role not in ("admin", "analyst"):
-        return jsonify({"error": "Invalid role. Role must be 'admin' or 'analyst'."}), 400
+    if new_role not in ("admin", "user"):
+        return jsonify({"error": "Invalid role. Role must be 'admin' or 'user'."}), 400
 
     conn = get_db()
     cur  = _cursor(conn)

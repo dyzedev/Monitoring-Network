@@ -885,7 +885,7 @@
         {% if user.role == 'admin' %}
         <div class="user-role-admin">⬡ Administrator</div>
         {% else %}
-        <div class="user-role-analyst">◈ Network Analyst</div>
+        <div class="user-role-analyst">◈ General User</div>
         {% endif %}
       </div>
     </div>
@@ -923,7 +923,7 @@
           <circle cx="12" cy="12" r="10"/>
           <path d="m16.2 7.8-2 6.3-6.4 2 2-6.3z"/>
         </svg>
-        <span>Analyst Console</span>
+        <span>User Console</span>
       </div>
       {% endif %}
     </div>
@@ -1240,7 +1240,7 @@
         {% if user.role != 'admin' %}
         <!-- Analyst notice banner -->
         <div style="padding:0.6rem 1.25rem;background:rgba(0,212,255,0.04);border-bottom:1px solid var(--noc-border);font-family:var(--noc-mono);font-size:0.72rem;color:var(--noc-muted);">
-          ℹ️ <strong>Analyst Operational View:</strong> Showing all monitored network nodes and threshold configs. Configuration modifications and device provisioning require Administrator privileges.
+          ℹ️ <strong>General User View:</strong> Showing all monitored network nodes and status thresholds. Configuration changes and device provisioning require Administrator privileges.
         </div>
         {% endif %}
 
@@ -1537,7 +1537,7 @@
           </div>
           <div class="inc-stat-mini">
             <span class="inc-stat-num" id="user-cnt-analyst" style="color:var(--noc-green);">0</span>
-            <span class="inc-stat-label">Analysts</span>
+            <span class="inc-stat-label">General Users</span>
           </div>
         </div>
       </div>
@@ -1736,7 +1736,7 @@
       <div class="form-group mb-4">
         <label class="form-label">System Role</label>
         <select id="role-select" class="form-control">
-          <option value="analyst">Analyst (Monitoring, Acknowledge, AI Diagnostics)</option>
+          <option value="user">General User (View Status, Acknowledge, AI Assistant)</option>
           <option value="admin">Administrator (Full Fleet Management, User Admin &amp; Incident Resolution)</option>
         </select>
       </div>
@@ -1863,7 +1863,7 @@
 <!-- ░░ SCRIPT LOGIC ░░ -->
 <script>
   // Current user role from body data attribute
-  const currentUserRole = document.body.dataset.role || 'analyst';
+  const currentUserRole = document.body.dataset.role || 'user';
   let monitoredDevices = [];
   let currentLogs = [];
   let deleteTargetId = null;
@@ -3038,7 +3038,7 @@
       const fullName = escapeHtml(`${u.first_name} ${u.last_name}`);
       const roleBadge = u.role === 'admin'
         ? '<span class="badge-role-admin">Administrator</span>'
-        : '<span class="badge-role-analyst">Analyst</span>';
+        : '<span class="badge-role-analyst">General User</span>';
 
       const createdDate = u.created_at ? u.created_at.slice(0, 10) : '&mdash;';
 
@@ -3073,7 +3073,7 @@
     document.getElementById('role-user-id').value = u.id;
     document.getElementById('role-user-name').textContent = fullName;
     document.getElementById('role-user-username').textContent = `@${u.username}`;
-    document.getElementById('role-select').value = u.role;
+    document.getElementById('role-select').value = u.role === 'admin' ? 'admin' : 'user';
     const errEl = document.getElementById('user-role-modal-error');
     if (errEl) errEl.style.display = 'none';
 
