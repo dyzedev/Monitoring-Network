@@ -1563,6 +1563,18 @@ def _background_monitor_loop():
         time.sleep(interval)
 
 
+def _telegram_bot_loop():
+    """Run the Telegram bot polling loop in a background thread when configured."""
+    import telegram_bot
+    time.sleep(3)
+    while True:
+        try:
+            telegram_bot.main(in_background_thread=True, enable_notification_loop=False)
+        except Exception as exc:
+            print(f"[NetGuard Telegram Bot] Thread error: {exc}")
+        time.sleep(15)
+
+
 def start_background_monitor(is_main_entry: bool = False):
     """
     Start the integrated background monitor thread once when running as a web server
@@ -1593,6 +1605,19 @@ def start_background_monitor(is_main_entry: bool = False):
         )
         thread.start()
         print("[NetGuard] Background monitoring thread started.")
+
+        tg_flag = os.environ.get("ENABLE_TELEGRAM_BOT", "").strip().lower()
+        tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+        tg_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        if tg_flag not in ("false", "0", "no") and tg_token and tg_chat:
+            if is_cloud_server or tg_flag in ("true", "1", "yes"):
+                tg_thread = threading.Thread(
+                    target=_telegram_bot_loop,
+                    name="netguard-telegram-bot",
+                    daemon=True,
+                )
+                tg_thread.start()
+                print("[NetGuard] Background Telegram bot thread started.")
 
 
 # ─────────────────────────────────────────────

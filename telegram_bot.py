@@ -791,10 +791,13 @@ async def notification_loop(bot: Bot) -> None:
 #  Entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
-def main() -> None:
+def main(in_background_thread: bool = False, enable_notification_loop: bool = True) -> None:
     """Build and run the Telegram bot application."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         raise ValueError("[NetGuard Bot] TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set in .env")
+
+    if in_background_thread:
+        asyncio.set_event_loop(asyncio.new_event_loop())
 
     print("[NetGuard Bot] Starting Telegram bot service...")
     application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
@@ -807,13 +810,18 @@ def main() -> None:
     application.add_handler(CommandHandler("diagnose", cmd_diagnose))
     application.add_handler(CommandHandler("summary",  cmd_summary))
 
-    async def post_init(app: Application) -> None:
-        asyncio.create_task(notification_loop(app.bot))
-        print("[NetGuard Bot] Notification background task scheduled.")
+    if enable_notification_loop:
+        async def post_init(app: Application) -> None:
+            asyncio.create_task(notification_loop(app.bot))
+            print("[NetGuard Bot] Notification background task scheduled.")
 
-    application.post_init = post_init
+        application.post_init = post_init
+
     print("[NetGuard Bot] Bot is running. Press Ctrl+C to stop.")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    if in_background_thread:
+        application.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=None)
+    else:
+        application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
